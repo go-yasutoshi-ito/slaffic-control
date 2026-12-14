@@ -1545,3 +1545,164 @@ func TestHandler_handleMention_reminderToAssignee(t *testing.T) {
 		})
 	}
 }
+
+func TestHandler_submitChangeHandler_swapRotation(t *testing.T) {
+	origMode := rotationMode
+	defer func() { rotationMode = origMode }()
+
+	botID := randomString(10)
+	server := slacktest.NewTestServer(func(c slacktest.Customize) {
+		c.Handle("/auth.test", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"ok": true, "user_id": "%s", "team_id": "T1234"}`, botID)
+		}))
+		c.Handle("/chat.postMessage", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok": true, "ts": "1234567890.123456"}`))
+		}))
+	})
+
+	go server.Start()
+	defer server.Stop()
+
+	api := slack.New("dummy-token", slack.OptionAPIURL(server.GetAPIURL()))
+	h, err := NewHandler()
+	assert.NoError(t, err)
+	h.client = api
+	h.botID = botID
+
+	tests := []struct {
+		name      string
+		mode      string
+		assignee  string
+		newUserID string
+		want      string
+	}{
+		{
+			name:      "per_inquiryでは交代した2人の順番を入れ替える",
+			mode:      "per_inquiry",
+			assignee:  "U00B",
+			newUserID: "U00D",
+			want:      "U00C,U00B,U00A,U00D",
+		},
+		{
+			name:      "新担当者がローテーションにいなければ何もしない",
+			mode:      "per_inquiry",
+			assignee:  "U00B",
+			newUserID: "U999",
+			want:      "U00C,U00D,U00A,U00B",
+		},
+		{
+			name:      "weeklyでは順番を変えない",
+			mode:      "weekly",
+			assignee:  "U00B",
+			newUserID: "U00D",
+			want:      "U00C,U00D,U00A,U00B",
+		},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rotationMode = tt.mode
+
+			// A B C D でBの問い合わせが起票され、ローテーションはCに進んでいる
+			err := h.ds.UpdateMentionSetting(botID, &model.MentionSetting{
+				BotID:     botID,
+				Usernames: "U00C,U00D,U00A,U00B",
+			})
+			assert.NoError(t, err)
+
+			inqTS := fmt.Sprintf("8888888888.00000%d", i)
+			err = h.ds.SaveInquiry(&model.Inquiry{
+				BotID:       botID,
+				Message:     "test inquiry",
+				Timestamp:   inqTS,
+				ChannelID:   "C999",
+				UserID:      "U111",
+				Mention:     tt.assignee,
+				AssingneeID: tt.assignee,
+				CreatedAt:   time.Now(),
+			})
+			assert.NoError(t, err)
+
+			callback := &slack.InteractionCallback{
+				Type: slack.InteractionTypeViewSubmission,
+				User: slack.User{ID: tt.newUserID},
+				View: slack.View{
+					CallbackID:      "change_handler_modal",
+					PrivateMetadata: fmt.Sprintf(`{"channel_id":"C999","inquiry_ts":"%s"}`, inqTS),
+					State: &slack.ViewState{
+						Values: map[string]map[string]slack.BlockAction{
+							"change_handler_block": {
+								"change_handler_select": slack.BlockAction{SelectedUser: tt.newUserID},
+							},
+						},
+					},
+				},
+			}
+			assert.NoError(t, h.submitChangeHandler(callback))
+
+			setting, err := h.ds.GetMentionSetting(botID)
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, setting.Usernames)
+		})
+	}
+}
+
+func TestHandler_submitHandler_swapRotation(t *testing.T) {
+	origMode := rotationMode
+	rotationMode = "per_inquiry"
+	defer func() { rotationMode = origMode }()
+
+	botID := randomString(10)
+	server := slacktest.NewTestServer(func(c slacktest.Customize) {
+		c.Handle("/auth.test", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"ok": true, "user_id": "%s", "team_id": "T1234"}`, botID)
+		}))
+		c.Handle("/chat.postMessage", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok": true, "ts": "1234567890.123456"}`))
+		}))
+	})
+
+	go server.Start()
+	defer server.Stop()
+
+	api := slack.New("dummy-token", slack.OptionAPIURL(server.GetAPIURL()))
+	h, err := NewHandler()
+	assert.NoError(t, err)
+	h.client = api
+	h.botID = botID
+
+	// A B C D でBの問い合わせが起票され、ローテーションはCに進んでいる
+	err = h.ds.UpdateMentionSetting(botID, &model.MentionSetting{
+		BotID:     botID,
+		Usernames: "U00C,U00D,U00A,U00B",
+	})
+	assert.NoError(t, err)
+
+	inqTS := "7777777777.000000"
+	err = h.ds.SaveInquiry(&model.Inquiry{
+		BotID:       botID,
+		Message:     "test inquiry",
+		Timestamp:   inqTS,
+		ChannelID:   "C999",
+		UserID:      "U111",
+		Mention:     "U00B",
+		AssingneeID: "U00B",
+		CreatedAt:   time.Now(),
+	})
+	assert.NoError(t, err)
+
+	// Dが「担当する」を押す
+	assert.NoError(t, h.submitHandler("U00D", "C999", inqTS))
+
+	inquiry, err := h.ds.GetInquiry(botID, inqTS)
+	assert.NoError(t, err)
+	assert.Equal(t, "U00D", inquiry.AssingneeID)
+
+	setting, err := h.ds.GetMentionSetting(botID)
+	assert.NoError(t, err)
+	assert.Equal(t, "U00C,U00B,U00A,U00D", setting.Usernames)
+}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1188,6 +1189,37 @@ func (h *Handler) rotateMentionsSilent() {
 	}
 }
 
+// swapMentionOrder: ローテーション上の2人の順番を入れ替える。どちらかがローテーションにいなければ何もしない
+func (h *Handler) swapMentionOrder(a, b string) {
+	if a == "" || b == "" || a == b {
+		return
+	}
+
+	setting, err := h.ds.GetMentionSetting(h.getBotUserID())
+	if err != nil {
+		slog.Error("Failed to get latest mention setting", slog.Any("err", err))
+		return
+	}
+
+	if setting.BotID == "" || setting.Usernames == "" {
+		return
+	}
+
+	ids := parseCSV(setting.Usernames)
+	ai, bi := slices.Index(ids, a), slices.Index(ids, b)
+	if ai < 0 || bi < 0 {
+		return
+	}
+
+	ids[ai], ids[bi] = ids[bi], ids[ai]
+	setting.Usernames = strings.Join(ids, ",")
+	if err := h.ds.UpdateMentionSetting(h.getBotUserID(), setting); err != nil {
+		slog.Error("Failed to save new mention setting (swap)", slog.Any("err", err))
+		return
+	}
+	slog.Info("Mention order swapped", slog.String("from", a), slog.String("to", b), slog.String("order", setting.Usernames))
+}
+
 // lookupRealNameOrHandle: "Uxxxx" or "Sxxxx" をユーザー/グループ名に変換
 func (h *Handler) lookupRealNameOrHandle(id string) (string, error) {
 	if strings.HasPrefix(id, "U") {
@@ -1461,10 +1493,19 @@ func (h *Handler) submitHandler(userID, channelID, ts string) error {
 
 	// ハンドラを保存
 	if inquiry != nil {
+		oldUserID := stripMentionID(inquiry.AssingneeID)
+		if oldUserID == "" {
+			oldUserID = stripMentionID(inquiry.Mention)
+		}
 		inquiry.Mention = userID
 		inquiry.AssingneeID = userID
 		if err := h.ds.SaveInquiry(inquiry); err != nil {
 			return fmt.Errorf("UpdateInquiry failed: %w", err)
+		}
+
+		// per_inquiryモード: 代わりに担当した分の順番を入れ替えて公平にする
+		if rotationMode == "per_inquiry" {
+			h.swapMentionOrder(oldUserID, userID)
 		}
 		slog.Info("Inquiry updated", slog.String("botID", h.getBotUserID()), slog.String("userID", userID), slog.String("channelID", channelID), slog.String("ts", ts))
 	} else {
@@ -1522,10 +1563,19 @@ func (h *Handler) submitChangeHandler(callback *slack.InteractionCallback) error
 	}
 
 	if inquiry != nil && inquiry.BotID != "" {
+		oldUserID := stripMentionID(inquiry.AssingneeID)
+		if oldUserID == "" {
+			oldUserID = stripMentionID(inquiry.Mention)
+		}
 		inquiry.Mention = newUserID
 		inquiry.AssingneeID = newUserID
 		if err := h.ds.SaveInquiry(inquiry); err != nil {
 			return fmt.Errorf("UpdateInquiry failed: %w", err)
+		}
+
+		// per_inquiryモード: 交代した分の順番を入れ替えて公平にする
+		if rotationMode == "per_inquiry" {
+			h.swapMentionOrder(oldUserID, newUserID)
 		}
 	}
 
