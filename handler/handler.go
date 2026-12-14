@@ -1346,12 +1346,9 @@ func (h *Handler) handleMention(event *myEvent) {
 		}
 
 		if mentionTS != "" {
-			setting, err := h.ds.GetMentionSetting(h.getBotUserID())
+			mention, err := h.reminderMention(mentionTS, event.ThreadTS)
 			if err != nil {
-				return
-			}
-			mention, err := setting.GetCurrentMention()
-			if err != nil {
+				slog.Error("reminderMention failed", slog.Any("err", err))
 				return
 			}
 			// 同じメンションで催促するだけ
@@ -1400,6 +1397,37 @@ func (h *Handler) handleMention(event *myEvent) {
 	if err != nil {
 		slog.Error("Failed to post message with button", slog.Any("err", err))
 	}
+}
+
+// reminderMention: 催促先のメンション文字列を返す。
+// 問い合わせにアサイン済みの担当者がいればその人を、いなければローテーション上の現在の担当を返す。
+// 問い合わせはBOTの投稿ts(botTS)で保存されている。既存スレッド内で起票された場合はスレッドの親tsと異なるため、両方で探す。
+func (h *Handler) reminderMention(botTS, threadTS string) (string, error) {
+	for _, ts := range []string{botTS, threadTS} {
+		inquiry, err := h.ds.GetInquiry(h.getBotUserID(), ts)
+		if err != nil {
+			return "", fmt.Errorf("GetInquiry failed: %w", err)
+		}
+		if inquiry == nil || inquiry.BotID == "" {
+			continue
+		}
+		id := stripMentionID(inquiry.AssingneeID)
+		if id == "" {
+			id = stripMentionID(inquiry.Mention)
+		}
+		switch {
+		case strings.HasPrefix(id, "U"):
+			return fmt.Sprintf("<@%s>", id), nil
+		case strings.HasPrefix(id, "S"):
+			return fmt.Sprintf("<!subteam^%s>", id), nil
+		}
+	}
+
+	setting, err := h.ds.GetMentionSetting(h.getBotUserID())
+	if err != nil {
+		return "", fmt.Errorf("GetMentionSetting failed: %w", err)
+	}
+	return setting.GetCurrentMention()
 }
 
 func newSectionBlock(blockID, text, actionID, buttonText, value string) *slack.SectionBlock {

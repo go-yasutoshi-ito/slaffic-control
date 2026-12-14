@@ -1438,3 +1438,110 @@ func TestHandler_handleMention_trace(t *testing.T) {
 		assert.Contains(t, rec.messages[0]["text"], "該当なし")
 	})
 }
+
+func TestHandler_handleMention_reminderToAssignee(t *testing.T) {
+	origMode := rotationMode
+	rotationMode = "per_inquiry"
+	defer func() { rotationMode = origMode }()
+
+	var postedTexts []string
+	var replies string
+	botID := randomString(10)
+
+	server := slacktest.NewTestServer(func(c slacktest.Customize) {
+		c.Handle("/auth.test", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"ok": true, "user_id": "%s", "team_id": "T1234"}`, botID)
+		}))
+		c.Handle("/conversations.replies", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"ok": true, "messages": %s, "has_more": false}`, replies)
+		}))
+		c.Handle("/chat.postMessage", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = r.ParseForm()
+			postedTexts = append(postedTexts, r.FormValue("text"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok": true, "ts": "9999.9999"}`))
+		}))
+	})
+
+	go server.Start()
+	defer server.Stop()
+
+	api := slack.New("dummy-token", slack.OptionAPIURL(server.GetAPIURL()))
+	h, err := NewHandler()
+	assert.NoError(t, err)
+	h.client = api
+	h.botID = botID
+
+	// per_inquiryで問い合わせ後にローテーションが進み、現在の先頭はU002
+	err = h.ds.UpdateMentionSetting(botID, &model.MentionSetting{
+		BotID:     botID,
+		Usernames: "U002,U003,U001",
+	})
+	assert.NoError(t, err)
+
+	tests := []struct {
+		name       string
+		inquiryTS  string // BOTが投稿した問い合わせのts
+		threadTS   string // 起票されたスレッドのts(既存スレッド内で起票した場合のみ)
+		assigneeID string
+		replies    string
+		want       string
+	}{
+		{
+			name:       "起票時の担当者に催促する",
+			inquiryTS:  "1000.0001",
+			assigneeID: "U001",
+			replies:    fmt.Sprintf(`[{"ts":"1000.0001","user":"%s"}]`, botID),
+			want:       "<@U001> さん、回答をお待ちしています。",
+		},
+		{
+			name:       "担当者変更後の担当者に催促する",
+			inquiryTS:  "1000.0002",
+			assigneeID: "U003",
+			replies:    fmt.Sprintf(`[{"ts":"1000.0002","user":"%s"}]`, botID),
+			want:       "<@U003> さん、回答をお待ちしています。",
+		},
+		{
+			name:       "既存スレッド内で起票された問い合わせの担当者に催促する",
+			inquiryTS:  "1000.0004",
+			threadTS:   "1000.0003",
+			assigneeID: "U001",
+			replies:    fmt.Sprintf(`[{"ts":"1000.0003","user":"U111"},{"ts":"1000.0004","user":"%s"}]`, botID),
+			want:       "<@U001> さん、回答をお待ちしています。",
+		},
+		{
+			name:     "問い合わせが見つからなければローテーションの先頭に催促する",
+			threadTS: "1000.0005",
+			replies:  fmt.Sprintf(`[{"ts":"1000.0005","user":"U111"},{"ts":"1000.0006","user":"%s"}]`, botID),
+			want:     "<@U002> さん、回答をお待ちしています。",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			postedTexts = nil
+			replies = tt.replies
+
+			if tt.inquiryTS != "" {
+				err := h.saveInquiry("問い合わせ", tt.inquiryTS, "C999", "U111", tt.assigneeID, tt.threadTS)
+				assert.NoError(t, err)
+			}
+
+			threadTS := tt.threadTS
+			if threadTS == "" {
+				threadTS = tt.inquiryTS
+			}
+			h.handleMention(&myEvent{
+				User:      "U111",
+				Channel:   "C999",
+				Text:      fmt.Sprintf("<@%s>", botID),
+				ThreadTS:  threadTS,
+				TimeStamp: "2000.0001",
+			})
+
+			assert.Equal(t, []string{tt.want}, postedTexts)
+		})
+	}
+}
